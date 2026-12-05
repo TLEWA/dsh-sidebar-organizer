@@ -30,6 +30,8 @@ composer dock, session header, right sidebar, and settings navigation.
 > can be checked from the console. For the full
 > version history and downloads see [Releases](https://github.com/TLEWA/dsh-sidebar-organizer/releases).
 
+If an older save responds late, it does not replace a newer edit queued by the same window.
+
 ## What it does
 
 | Location | Contents | Drag axis |

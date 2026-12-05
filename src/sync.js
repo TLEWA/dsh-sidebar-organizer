@@ -55,6 +55,7 @@ let syncPullAttempts = 0;
 // every write and timer: an AbortController would only cancel the fetch, and the
 // catch branch would still re-arm the retry timer.
 let syncEpoch = 0;
+let syncLocalEdit = 0;
 let syncLastWakeAt = 0;
 const syncDiag = {
   state: "idle",
@@ -116,6 +117,7 @@ function noteLocalChange(options) {
   if (user) markLayoutCustomized();
   if (reset) syncResetQueued = true;
   if (!user && !reset) return;
+  syncLocalEdit += 1;
   syncDiag.state = syncDiag.state === "idle" ? "pending" : syncDiag.state;
   writeSyncMeta(syncMeta({ updatedAt: Date.now() }));
   if ((user || syncResetQueued) && isCrossWindowEnabled()) scheduleHostPush(SYNC_PUSH_DELAY_MS);
@@ -164,6 +166,7 @@ async function pushHostLayout(force) {
   const epoch = syncEpoch;
   const meta = readSyncMeta();
   const updatedAt = Number(meta.updatedAt) || Date.now();
+  const sentEdit = syncLocalEdit;
   try {
     const response = await fetch(SYNC_ROUTE, {
       method: "POST",
@@ -178,6 +181,9 @@ async function pushHostLayout(force) {
     syncDiag.pushes += 1;
     syncDiag.state = "ready";
     syncDiag.lastError = null;
+    // This response describes the layout sent above, not an edit made while
+    // the request was open. Keep the newer metadata and its scheduled push.
+    if (sentEdit !== syncLocalEdit) return;
     const remoteAt = Number(body && body.updatedAt) || 0;
     if (body && body.layout && remoteAt > updatedAt) {
       // Another window wrote while this request was in flight; its copy wins.
