@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Fix cross-window layout sync so a delayed response to an older save cannot discard a newer queued layout edit.
+
 ## [0.11.3] - 2026-11-22
 
 ### English
