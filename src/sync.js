@@ -118,6 +118,11 @@ function noteLocalChange(options) {
   if (!user && !reset) return;
   syncDiag.state = syncDiag.state === "idle" ? "pending" : syncDiag.state;
   writeSyncMeta(syncMeta({ updatedAt: Date.now() }));
+  // A deliberate edit after sharing resumed supersedes the pending host read.
+  if (syncForceAdopt) {
+    syncForceAdopt = false;
+    cancelHostPullRetry();
+  }
   if ((user || syncResetQueued) && isCrossWindowEnabled()) scheduleHostPush(SYNC_PUSH_DELAY_MS);
 }
 
@@ -203,6 +208,19 @@ async function pushHostLayout(force) {
   }
 }
 
+function cancelHostPullRetry() {
+  if (syncPullTimer) window.clearTimeout(syncPullTimer);
+  syncPullTimer = 0;
+  syncPullAttempts = 0;
+}
+
+function validSharedLayoutRead(body) {
+  if (!body || body.ok !== true || !Number.isFinite(body.updatedAt)) return false;
+  if (body.layout === null) return body.updatedAt === 0;
+  const scopes = body.layout?.scopes;
+  return !!scopes && typeof scopes === "object" && !Array.isArray(scopes);
+}
+
 async function pullHostLayout() {
   if (!isCrossWindowEnabled()) {
     syncDiag.state = "disabled";
@@ -210,6 +228,7 @@ async function pullHostLayout() {
   }
   const meta = readSyncMeta();
   const startedAt = Number(meta.updatedAt) || 0;
+  const resuming = syncForceAdopt;
   const epoch = syncEpoch;
   try {
     const response = await fetch(SYNC_ROUTE, {
@@ -220,40 +239,47 @@ async function pullHostLayout() {
     if (epoch !== syncEpoch) return false;
     if (!response.ok) throw new Error("HTTP " + response.status);
     const body = await response.json();
-    if (epoch !== syncEpoch) return false;
+    if (epoch !== syncEpoch || (resuming && !syncForceAdopt)) return false;
+    // A failed or incomplete read is not an empty host. Keep the preference
+    // for the shared copy through the existing retry and wake paths.
+    if (resuming && !validSharedLayoutRead(body)) throw new Error("Invalid shared layout response");
     syncDiag.pulls += 1;
     syncDiag.state = "ready";
     syncDiag.lastError = null;
-    syncPullAttempts = 0;
+    cancelHostPullRetry();
     const remoteAt = Number(body && body.updatedAt) || 0;
     // Read the local revision after the await: a drag made while the request was
     // open is newer than anything this response can carry, and must not be
     // overwritten by an older host copy.
     const localAt = Number(readSyncMeta().updatedAt) || 0;
+    if (resuming) syncForceAdopt = false;
     if (localAt !== startedAt) {
       syncDiag.state = "local-newer";
       return false;
     }
 
     if (!body || !body.layout || !hasLayoutContent(body.layout)) {
-      // A host without a copy never overrides what this window already shows.
-      syncDiag.state = isLayoutCustomized() ? "push-pending" : "empty-host";
+      // An existing layout with no rows can be a deliberate reset.
+      // Only an explicit null permits publishing private edits on resume.
+      const publish = isLayoutCustomized() && (!resuming || body.layout === null);
+      syncDiag.state = publish ? "push-pending" : "empty-host";
+      if (resuming && publish && syncStarted) scheduleHostPush(SYNC_PUSH_DELAY_MS);
       return false;
     }
     const customized = isLayoutCustomized();
-    if (syncClaiming) {
+    if (syncClaiming && !resuming) {
       // This window holds a hand-made layout from before host sync existed;
       // publish it instead of letting a later copy from another window win.
       syncDiag.state = "local-newer";
       return false;
     }
-    if (customized && remoteAt <= localAt && !syncForceAdopt) {
+    if (customized && remoteAt <= localAt && !resuming) {
       syncDiag.state = "local-newer";
       return false;
     }
     return adoptHostLayout(body.layout, remoteAt);
   } catch (error) {
-    if (epoch !== syncEpoch) return false;
+    if (epoch !== syncEpoch || (resuming && !syncForceAdopt)) return false;
     syncFailure(error);
     if (syncPullAttempts < SYNC_PULL_RETRY_LIMIT) {
       // The host route may not be mounted yet while the app is still booting.
@@ -331,19 +357,13 @@ function setCrossWindowEnabled(enabled) {
   if (next) {
     syncDiag.state = "idle";
     syncForceAdopt = true;
-    const epoch = syncEpoch;
-    pullHostLayout().then((adopted) => {
-      if (epoch !== syncEpoch || !syncStarted) {
-        syncForceAdopt = false;
-        return;
-      }
-      syncForceAdopt = false;
-      if (!adopted && isLayoutCustomized()) scheduleHostPush(SYNC_PUSH_DELAY_MS);
-    });
+    pullHostLayout();
   } else {
     // Turning sharing off also invalidates the requests already in flight, so a
     // pull or push that finishes later cannot write behind the switch.
     syncEpoch += 1;
+    syncForceAdopt = false;
+    cancelHostPullRetry();
     syncPushRunning = false;
     if (syncPushTimer) {
       window.clearTimeout(syncPushTimer);
@@ -389,10 +409,11 @@ function startHostSync() {
   // The first projection pass is queued on a frame; wait for it so the row
   // order the host registered is known before deciding whether this window
   // holds a hand-made layout (see layoutArrangedByUser).
+  const epoch = syncEpoch;
   const begin = () => {
     // disable() can run before this frame: stopHostSync() has already flipped
     // the flag, so the pending first pull must not fire.
-    if (!syncStarted) return;
+    if (epoch !== syncEpoch || !syncStarted) return;
     const meta = readSyncMeta();
     // A window that never synced may still hold a hand-made layout: 0.7.1 and
     // older had nowhere else to put one, so its copy is the only surviving
@@ -406,7 +427,6 @@ function startHostSync() {
       syncClaiming = true;
     }
     writeSyncMeta(syncMeta());
-    const epoch = syncEpoch;
     pullHostLayout().then((adopted) => {
       syncClaiming = false;
       if (epoch !== syncEpoch || !syncStarted) return;
@@ -428,6 +448,7 @@ function startHostSync() {
 function stopHostSync() {
   if (!syncStarted) return;
   syncStarted = false;
+  syncForceAdopt = false;
   // Invalidate the continuations of requests that are already in flight.
   syncEpoch += 1;
   document.removeEventListener("visibilitychange", onSyncWake);
@@ -438,14 +459,10 @@ function stopHostSync() {
   }
   syncPushTimerAt = 0;
   syncPushForce = false;
-  if (syncPullTimer) {
-    window.clearTimeout(syncPullTimer);
-    syncPullTimer = 0;
-  }
+  cancelHostPullRetry();
   syncPushRunning = false;
   syncPushQueued = false;
   syncResetQueued = false;
-  syncPullAttempts = 0;
 }
 
 

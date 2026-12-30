@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Fix an issue where turning layout sharing back on could overwrite a saved
+  layout with local edits after a failed or incomplete read from the host.
+
 ## [0.11.3] - 2026-11-22
 
 ### English
