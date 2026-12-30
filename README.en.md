@@ -159,6 +159,9 @@ composer dock, session header, right sidebar, and settings navigation.
   browser (`http://127.0.0.1:<port>`) share the same order across restarts and
   port changes. The "Shared layout" switch at the top of the settings page turns
   it off, after which every window keeps only its own local layout.
+  When you turn sharing back on, the window retries a failed read. It
+  automatically uploads changes made while sharing was off only if the host
+  confirms that it has no saved layout.
 - **Region-scoped reset**: "Reset default order" in each More menu resets only
   that region (left sidebar, conversation, or right sidebar) and immediately
   reveals its tucked rows. Resetting never changes the per-section drag
